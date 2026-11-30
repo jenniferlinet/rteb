@@ -68,16 +68,20 @@ def _reranker_model_name():
     if os.environ.get("RERANKER_MODEL"):
         return os.environ["RERANKER_MODEL"]
     return "cross-encoder/ms-marco-MiniLM-L-6-v2"
-MAX_SUMMARY_SENTENCES = 5
+MAX_SUMMARY_SENTENCES = 8
 MIN_SENTENCE_CHARS = 28
+SUMMARY_QUERY_WORDS = {
+    "summary", "summarize", "summarise", "overview", "outline", "describe",
+    "topics", "chapters", "content", "contents", "gist", "brief",
+}
 
 # -------------------------------------------------------------
 # PDF Upload
 # -------------------------------------------------------------
 st.title("RTEB Retrieval Dashboard")
 st.caption(
-    "Upload a PDF · compare Keyword, Semantic, and Hybrid search · "
-    "extractive answers with cross-encoder reranking"
+    "Keyword: term counts + passages · Semantic: chat-style PDF answers · "
+    "Hybrid: both · comparison at the end (no passage dump)"
 )
 uploaded_pdf = st.file_uploader(
     "Upload a PDF document (this session only — refresh clears it)",
@@ -113,12 +117,19 @@ def prepare_search_query(query):
     return display, search
 
 
+def is_summary_query(query):
+    _, sq = prepare_search_query(query)
+    tokens = set(re.findall(r"[a-z0-9]+", sq))
+    return bool(tokens & SUMMARY_QUERY_WORDS) or "whole pdf" in sq or "entire pdf" in sq
+
+
 def query_terms(search_query):
     stop = {
         "a", "an", "the", "is", "are", "was", "were", "to", "for", "of",
         "in", "on", "at", "and", "or", "do", "does", "did", "i", "my",
         "how", "what", "when", "where", "why", "can", "with", "from",
-        "it", "this", "that", "your", "document",
+        "it", "this", "that", "your", "document", "pdf", "give", "please",
+        "summary", "summarize", "summarise", "overview", "outline",
     }
     return {
         w
@@ -372,18 +383,18 @@ def minmax_norm(values):
 # -------------------------------------------------------------
 # Relevance evaluation (cross-encoder — stable vs small LLM)
 # -------------------------------------------------------------
-def score_to_five(raw_score, peer_scores):
-    peers = list(peer_scores)
-    if len(peers) <= 1:
-        norm = 1 / (1 + np.exp(-float(raw_score)))
-        return int(np.clip(np.round(norm * 4 + 1), 1, 5))
-
-    lo, hi = min(peers), max(peers)
-    if hi == lo:
-        norm = 1.0
-    else:
-        norm = (float(raw_score) - lo) / (hi - lo)
+def rerank_to_relevance(raw_score):
+    """Absolute scale (not relative to peers) for cross-encoder logits."""
+    raw = float(raw_score)
+    norm = 1 / (1 + np.exp(-raw))
     return int(np.clip(np.round(norm * 4 + 1), 1, 5))
+
+
+def blended_relevance(raw_score, similarity, weight_similarity=0.35):
+    base = rerank_to_relevance(raw_score)
+    sim_boost = int(np.clip(np.round(similarity * 5), 0, 5))
+    blended = (1 - weight_similarity) * base + weight_similarity * sim_boost
+    return int(np.clip(np.round(blended), 1, 5))
 
 
 def verdict_from_score(score):
@@ -417,10 +428,16 @@ def build_analysis(query, passage, rerank_raw, keyword_sim, semantic_sim, score)
     )
 
 
-def evaluate_passage(query, passage, peer_rerank_scores, keyword_sim, semantic_sim):
+def evaluate_passage(query, passage, keyword_sim, semantic_sim, method):
     _, search_q = prepare_search_query(query)
     rerank_raw = float(get_reranker().predict([(search_q, passage)])[0])
-    score = score_to_five(rerank_raw, peer_rerank_scores)
+    if method == "Keyword":
+        sim = keyword_sim
+    elif method == "Semantic":
+        sim = semantic_sim
+    else:
+        sim = 0.5 * keyword_sim + 0.5 * semantic_sim
+    score = blended_relevance(rerank_raw, sim)
     return {
         "llm_score": score,
         "verdict": verdict_from_score(score),
@@ -428,6 +445,8 @@ def evaluate_passage(query, passage, peer_rerank_scores, keyword_sim, semantic_s
             query, passage, rerank_raw, keyword_sim, semantic_sim, score
         ),
         "rerank_raw": rerank_raw,
+        "keyword_sim": float(keyword_sim),
+        "semantic_sim": float(semantic_sim),
     }
 
 
@@ -488,7 +507,6 @@ def build_retrieval_results(method, query, keyword_sim, semantic_sim, combined, 
 
     ranked_indices = sorted(index_list, key=rank_score, reverse=True)[:top_k]
     rerank_map = dict(zip(index_list, rerank_scores))
-    peer_scores = [rerank_map[idx] for idx in ranked_indices]
 
     results = []
     for idx in ranked_indices:
@@ -497,9 +515,9 @@ def build_retrieval_results(method, query, keyword_sim, semantic_sim, combined, 
         evaluation = evaluate_passage(
             query,
             passage,
-            peer_scores,
             float(keyword_sim[idx]),
             float(semantic_sim[idx]),
+            method,
         )
         results.append({
             "text": passage,
@@ -510,60 +528,258 @@ def build_retrieval_results(method, query, keyword_sim, semantic_sim, combined, 
     return results
 
 
-def summarize_method(results, top_k):
-    scores = [r["llm_score"] for r in results]
-    strong_hits = sum(1 for s in scores if s >= 4)
-    return {
-        "avg_score": round(float(np.mean(scores)), 2),
-        "strong_hits": strong_hits,
-        "top_k": top_k,
-    }
+def count_keywords_in_pdf(terms, doc_texts):
+    full = " ".join(doc_texts).lower()
+    counts = {}
+    for term in sorted(terms):
+        pattern = re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
+        counts[term] = len(pattern.findall(full))
+    return counts
 
 
-def pick_best_method(comparison_rows):
-    return max(
-        comparison_rows,
-        key=lambda r: (r["avg_score"], r["strong_hits"]),
+def doc_texts_lead(text):
+    m = re.search(
+        r"(Chapter\s+\d+[^.]{0,80}|Grade\s+10\s+Biology[^.]{0,80})",
+        text,
+        re.IGNORECASE,
     )
+    if m:
+        return normalize_text(m.group(0))
+    sents = split_sentences(text)
+    return sents[0][:120] if sents else text[:120]
 
 
-def render_method_comparison(comparison_rows, method_results):
-    st.subheader("Comparison: Keyword vs Semantic vs Hybrid")
-    winner = pick_best_method(comparison_rows)
-    labels = {
-        "Keyword": "Matches **exact words** in the PDF (good for error codes, names).",
-        "Semantic": "Matches **meaning** even if wording differs.",
-        "Hybrid": "Combines both word match and meaning.",
-    }
+def chapter_lead_sentences(doc_texts):
+    leads = []
+    for text in doc_texts:
+        m = re.search(
+            r"(Chapter\s+\d+[^.]{0,80}|Grade\s+10\s+Biology[^.]{0,120})",
+            text,
+            re.IGNORECASE,
+        )
+        if m:
+            lead = normalize_text(m.group(0))
+            if lead not in leads:
+                leads.append(lead)
+        else:
+            first = split_sentences(text)[:1]
+            if first and first[0] not in leads:
+                leads.append(first[0])
+    return leads
 
-    cols = st.columns(3)
-    for col, row in zip(cols, comparison_rows):
-        method = row["Method"]
-        top = method_results[method][0]["text"] if method_results[method] else ""
-        preview = (top[:120] + "…") if len(top) > 120 else top
-        with col:
-            badge = " 🏆 Best for this query" if method == winner["Method"] else ""
-            st.markdown(f"#### {method}{badge}")
-            st.markdown(labels[method])
-            st.markdown(
-                f"**Average match:** {row['avg_score']}/5  \n"
-                f"**Strong passages:** {row['strong_hits']} of {row['top_k']}"
+
+def document_summary_answer(doc_texts, max_points=MAX_SUMMARY_SENTENCES):
+    leads = chapter_lead_sentences(doc_texts)
+    bullets = []
+    for lead in leads[:max_points]:
+        chunk = next((t for t in doc_texts if lead[:40] in t), "")
+        if chunk:
+            body = sentence_candidates_from_passage(chunk)[:2]
+            if body:
+                bullets.append(f"**{lead}** — {body[0]}")
+            else:
+                bullets.append(f"**{lead}**")
+    return bullets
+
+
+def chatbot_style_answer(query, retrieved_docs, doc_texts):
+    if is_summary_query(query):
+        bullets = document_summary_answer(doc_texts)
+        if bullets:
+            intro = (
+                "Here is a concise overview of your PDF based on its chapters "
+                "and main sections:"
             )
-            if preview:
-                st.caption(f"Top hit: _{preview}_")
+            return intro + "\n\n" + "\n\n".join(f"• {b}" for b in bullets)
+        return "I could not extract enough structure to summarize this PDF."
 
-    tops = [method_results[m][0]["text"] if method_results[m] else "" for m in method_results]
-    if len(set(tops)) == 1 and tops[0]:
-        st.warning(
-            "All three methods returned the same top passage for this query. "
-            "Try a more specific question, exact error text (Keyword), or "
-            "rephrase (Semantic)."
+    _, search_q = prepare_search_query(query)
+    answer, _ = build_direct_answer(query, retrieved_docs)
+    if answer:
+        return (
+            f"**Question:** {query}\n\n"
+            f"**From your document:** {answer}\n\n"
+            "_This reply uses only text from your PDF (extractive, not invented)._"
         )
 
-    st.success(
-        f"**Recommendation for this query:** use **{winner['Method']}** "
-        f"(highest average match: {winner['avg_score']}/5)."
+    hf = generate_llm_answer(query, retrieved_docs)
+    if hf and not str(hf).startswith("Could not"):
+        return hf
+
+    if retrieved_docs:
+        top = sentence_candidates_from_passage(retrieved_docs[0]["text"])[:2]
+        if top:
+            return (
+                f"**Question:** {query}\n\n"
+                + " ".join(top)
+            )
+    return (
+        "I couldn't find a clear answer in the PDF for that question. "
+        "Try naming a chapter topic or an exact term from the file."
     )
+
+
+def summarize_method_stats(method, results, top_k, keyword_sim, semantic_sim):
+    if not results:
+        return {
+            "Method": method,
+            "avg_similarity": 0.0,
+            "avg_relevance": 0.0,
+            "strong_hits": 0,
+            "top_k": top_k,
+        }
+    if method == "Keyword":
+        sims = [r["keyword_sim"] for r in results]
+    elif method == "Semantic":
+        sims = [r["semantic_sim"] for r in results]
+    else:
+        sims = [(r["keyword_sim"] + r["semantic_sim"]) / 2 for r in results]
+    rel = [r["llm_score"] for r in results]
+    return {
+        "Method": method,
+        "avg_similarity": round(float(np.mean(sims)), 3),
+        "avg_relevance": round(float(np.mean(rel)), 2),
+        "strong_hits": sum(1 for s in rel if s >= 4),
+        "top_k": top_k,
+        "top_similarity": round(float(max(sims)), 3),
+        "top_relevance": max(rel),
+    }
+
+
+def recommend_method(query, stats_rows):
+    winner = max(
+        stats_rows,
+        key=lambda r: (r["avg_relevance"], r["avg_similarity"], r["strong_hits"]),
+    )
+    terms = query_terms(prepare_search_query(query)[1])
+    summary = is_summary_query(query)
+
+    reasons = {
+        "Keyword": (
+            "Best when your question uses **exact words** you expect in the file "
+            "(names, codes, definitions)."
+        ),
+        "Semantic": (
+            "Best when you ask in **natural language** or want a **chat-style** "
+            "answer grounded in the PDF."
+        ),
+        "Hybrid": (
+            "Best when you want **both** lexical match and meaning combined."
+        ),
+    }
+
+    if summary:
+        why = (
+            f"**{winner['Method']}** ranked highest for this **summary-style** "
+            f"question (avg relevance {winner['avg_relevance']}/5, "
+            f"avg similarity {winner['avg_similarity']}). "
+            "Semantic/Hybrid usually handle broad 'summarize the PDF' requests better; "
+            "Keyword helps if you named specific terms."
+        )
+    elif terms and winner["Method"] == "Keyword":
+        why = (
+            f"**Keyword** wins because your query terms ({', '.join(sorted(terms))}) "
+            f"match the document lexically (avg similarity {winner['avg_similarity']}, "
+            f"relevance {winner['avg_relevance']}/5)."
+        )
+    elif winner["Method"] == "Semantic":
+        why = (
+            f"**Semantic** wins on meaning for this phrasing "
+            f"(avg similarity {winner['avg_similarity']}, "
+            f"relevance {winner['avg_relevance']}/5)."
+        )
+    else:
+        why = (
+            f"**Hybrid** balances keyword and semantic signals "
+            f"(avg similarity {winner['avg_similarity']}, "
+            f"relevance {winner['avg_relevance']}/5)."
+        )
+
+    return winner, reasons[winner["Method"]], why
+
+
+def render_method_comparison(stats_rows, query):
+    st.subheader("Which method is best for this query?")
+    winner, tagline, why = recommend_method(query, stats_rows)
+
+    for row in stats_rows:
+        badge = " 🏆" if row["Method"] == winner["Method"] else ""
+        st.markdown(
+            f"**{row['Method']}**{badge} · "
+            f"avg similarity **{row['avg_similarity']}** · "
+            f"avg relevance **{row['avg_relevance']}/5** · "
+            f"strong hits **{row['strong_hits']}/{row['top_k']}**"
+        )
+
+    st.success(f"**Recommended:** {winner['Method']} — {tagline}")
+    st.info(why)
+
+
+def render_keyword_panel(query, results, doc_texts):
+    _, search_q = prepare_search_query(query)
+    terms = query_terms(search_q)
+    if not terms and not is_summary_query(query):
+        st.warning(
+            "No searchable keywords in your question. "
+            "Use specific nouns (e.g. *hemoglobin*, *photosynthesis*)."
+        )
+        terms = set()
+
+    st.subheader("Keyword search")
+    if terms:
+        counts = count_keywords_in_pdf(terms, doc_texts)
+        st.markdown("**Term counts in the full PDF**")
+        for term, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
+            st.markdown(f"- `{term}`: **{cnt}** occurrence(s)")
+    elif is_summary_query(query):
+        st.caption(
+            "Summary request — showing passages with the strongest TF-IDF density."
+        )
+
+    st.markdown("**Relevant passages**")
+    for i, doc in enumerate(results, 1):
+        overlap = query_term_overlap(query, doc["text"])
+        st.markdown(f"**Passage {i}**")
+        st.write(doc["text"])
+        st.caption(
+            f"TF-IDF similarity: **{doc['similarity']:.3f}** · "
+            f"Relevance: **{doc['llm_score']}/5** · "
+            f"Matched terms: {', '.join(overlap) if overlap else '—'}"
+        )
+
+
+def render_semantic_panel(query, results, doc_texts):
+    st.subheader("Semantic (chat-style) answer")
+    st.chat_message("assistant").markdown(
+        chatbot_style_answer(query, results, doc_texts)
+    )
+    with st.expander("Source passages used"):
+        for i, doc in enumerate(results, 1):
+            st.markdown(f"**Passage {i}** — semantic sim **{doc['semantic_sim']:.3f}**, "
+                        f"relevance **{doc['llm_score']}/5**")
+            st.write(doc["text"])
+
+
+def render_hybrid_panel(query, results, doc_texts):
+    _, search_q = prepare_search_query(query)
+    terms = query_terms(search_q)
+    st.subheader("Hybrid answer")
+    if terms:
+        counts = count_keywords_in_pdf(terms, doc_texts)
+        bits = [f"`{k}` ×{v}" for k, v in counts.items() if v > 0]
+        if bits:
+            st.markdown("**Keyword signal:** " + ", ".join(bits))
+    st.chat_message("assistant").markdown(
+        chatbot_style_answer(query, results, doc_texts)
+    )
+    with st.expander("Source passages used"):
+        for i, doc in enumerate(results, 1):
+            kw, sem = doc["keyword_sim"], doc["semantic_sim"]
+            st.markdown(
+                f"**Passage {i}** — keyword **{kw:.3f}**, semantic **{sem:.3f}**, "
+                f"relevance **{doc['llm_score']}/5**"
+            )
+            st.write(doc["text"])
 
 
 def split_sentences(text):
@@ -659,10 +875,11 @@ top_k = st.slider("Select number of top documents (k):", 1, 10, 3)
 with st.expander("Tips for better results"):
     st.markdown(
         """
-- Ask **specific** questions; use words you expect to appear in the document.
-- Try **Hybrid** first; use **Keyword** for exact phrases or error messages.
-- The **summary** uses only sentences from your PDF (nothing invented).
-- **AI answer** needs a free [Hugging Face token](https://huggingface.co/settings/tokens) in Streamlit Secrets as `HF_TOKEN`.
+- **Keyword** — counts how often your terms appear + top TF-IDF passages.
+- **Semantic** — natural-language answer from the PDF (chat-style).
+- **Hybrid** — keyword counts + chat-style answer.
+- For *summarize the PDF*, use **Semantic** or **Hybrid**.
+- Optional **HF_TOKEN** improves AI phrasing only.
         """
     )
 
@@ -702,60 +919,98 @@ if query:
 
             methods = ["Keyword", "Semantic", "Hybrid"]
             method_results = {}
-            comparison_rows = []
+            stats_rows = []
 
-            for method in methods:
-                results = build_retrieval_results(
-                    method, query, keyword_sim, semantic_sim, combined_sim, top_k
-                )
-                method_results[method] = results
-                comparison_rows.append(
-                    {"Method": method, **summarize_method(results, top_k)}
-                )
+            if is_summary_query(query):
+                for method in methods:
+                    pool = min(len(DOC_TEXTS), top_k + 3)
+                    if method == "Keyword":
+                        order = np.argsort(keyword_sim)[::-1][:pool]
+                    elif method == "Semantic":
+                        order = np.argsort(semantic_sim)[::-1][:pool]
+                    else:
+                        order = np.argsort(combined_sim)[::-1][:pool]
+                    diverse = []
+                    seen_lead = set()
+                    for idx in order:
+                        lead = doc_texts_lead(DOC_TEXTS[int(idx)])
+                        key = lead[:50].lower()
+                        if key in seen_lead and len(diverse) >= top_k:
+                            continue
+                        seen_lead.add(key)
+                        diverse.append(int(idx))
+                        if len(diverse) >= top_k:
+                            break
+                    if len(diverse) < top_k:
+                        for idx in order:
+                            if int(idx) not in diverse:
+                                diverse.append(int(idx))
+                            if len(diverse) >= top_k:
+                                break
+                    results = []
+                    for idx in diverse:
+                        passage = DOC_TEXTS[idx]
+                        rerank_raw = float(
+                            get_reranker().predict(
+                                [(prepare_search_query(query)[1], passage)]
+                            )[0]
+                        )
+                        ev = evaluate_passage(
+                            query,
+                            passage,
+                            float(keyword_sim[idx]),
+                            float(semantic_sim[idx]),
+                            method,
+                        )
+                        sim = (
+                            float(keyword_sim[idx])
+                            if method == "Keyword"
+                            else float(semantic_sim[idx])
+                            if method == "Semantic"
+                            else float(combined_sim[idx])
+                        )
+                        results.append({
+                            "text": passage,
+                            "similarity": sim,
+                            "rerank_raw": rerank_raw,
+                            **ev,
+                        })
+                    method_results[method] = results
+                    stats_rows.append(
+                        summarize_method_stats(
+                            method, results, top_k, keyword_sim, semantic_sim
+                        )
+                    )
+            else:
+                for method in methods:
+                    results = build_retrieval_results(
+                        method,
+                        query,
+                        keyword_sim,
+                        semantic_sim,
+                        combined_sim,
+                        top_k,
+                    )
+                    method_results[method] = results
+                    stats_rows.append(
+                        summarize_method_stats(
+                            method, results, top_k, keyword_sim, semantic_sim
+                        )
+                    )
 
             retrieved_docs = method_results[retrieval_method]
-            direct_answer, direct_sents = build_direct_answer(
-                query, retrieved_docs
-            )
-            summary_text, summary_sentences = extractive_answer_summary(
-                query, retrieved_docs
-            )
-            llm_answer = generate_llm_answer(query, retrieved_docs)
     except Exception as exc:
         st.error(f"Something went wrong while retrieving: {exc}")
         st.stop()
 
-    best = retrieved_docs[0] if retrieved_docs else None
-
-    st.subheader("✅ Answer")
-    if direct_answer:
-        st.success(direct_answer)
-        st.caption(
-            f"From your uploaded PDF ({retrieval_method} retrieval). "
-            "Text only — not generated by an external LLM."
-        )
+    if retrieval_method == "Keyword":
+        render_keyword_panel(query, retrieved_docs, DOC_TEXTS)
+    elif retrieval_method == "Semantic":
+        render_semantic_panel(query, retrieved_docs, DOC_TEXTS)
     else:
-        st.warning(
-            "Could not build a short answer from this PDF for that question. "
-            "Try rephrasing or check the source passage below."
-        )
+        render_hybrid_panel(query, retrieved_docs, DOC_TEXTS)
 
-    if llm_answer and not llm_answer.startswith("Could not"):
-        with st.expander("Optional AI rephrase (Hugging Face)"):
-            st.markdown(llm_answer)
-
-    if best:
-        with st.expander("Source passage (verbatim from PDF)"):
-            st.write(best["text"])
-    if summary_text and summary_text != direct_answer:
-        with st.expander("Additional supporting sentences"):
-            st.write(summary_text)
-
-    render_method_comparison(comparison_rows, method_results)
-
-    st.subheader(f"🔍 Retrieved Passages — {retrieval_method}")
-    for i, doc in enumerate(retrieved_docs, 1):
-        render_passage_card(doc, i)
+    render_method_comparison(stats_rows, query)
 
 st.divider()
 st.caption(f"[View source on GitHub]({GITHUB_URL})")
