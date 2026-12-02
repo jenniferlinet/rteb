@@ -537,48 +537,70 @@ def count_keywords_in_pdf(terms, doc_texts):
     return counts
 
 
-def doc_texts_lead(text):
-    m = re.search(
-        r"(Chapter\s+\d+[^.]{0,80}|Grade\s+10\s+Biology[^.]{0,80})",
-        text,
+def fix_pdf_punctuation(text):
+    return re.sub(r"\s*\?\s*", " — ", normalize_text(text))
+
+
+def summarize_chunk(chunk_text):
+    """One bullet: chapter title + one non-duplicated summary sentence."""
+    text = fix_pdf_punctuation(chunk_text)
+    chap = re.search(r"Chapter\s+(\d+):\s*([^—\n.]{3,70})", text, re.IGNORECASE)
+    if not chap:
+        sents = sentence_candidates_from_passage(text)
+        if sents:
+            return "Section", sents[0][:280]
+        return None
+
+    num = chap.group(1)
+    title = normalize_text(chap.group(2).split("—")[0].strip())
+    label = f"Chapter {num}: {title}"
+
+    prefix_re = re.compile(
+        rf"^Grade\s+10\s+Biology.*?Chapter\s+{num}\s*:\s*[^.]+\s*",
         re.IGNORECASE,
     )
-    if m:
-        return normalize_text(m.group(0))
+
+    for sent in sentence_candidates_from_passage(text):
+        sent_clean = prefix_re.sub("", sent).strip()
+        sent_clean = re.sub(r"^" + re.escape(title) + r"\s*", "", sent_clean).strip()
+        if len(sent_clean) < MIN_SENTENCE_CHARS:
+            continue
+        if sent_clean.lower().startswith(title.lower()[:20]):
+            continue
+        return label, sent_clean
+
+    tail = text[chap.end() :].split("Sample questions")[0].strip()
+    tail = prefix_re.sub("", tail).strip()
+    if len(tail) >= MIN_SENTENCE_CHARS:
+        return label, tail[:320] + ("…" if len(tail) > 320 else "")
+    return label, None
+
+
+def doc_texts_lead(text):
+    parsed = summarize_chunk(text)
+    if parsed:
+        return parsed[0]
     sents = split_sentences(text)
     return sents[0][:120] if sents else text[:120]
 
 
-def chapter_lead_sentences(doc_texts):
-    leads = []
-    for text in doc_texts:
-        m = re.search(
-            r"(Chapter\s+\d+[^.]{0,80}|Grade\s+10\s+Biology[^.]{0,120})",
-            text,
-            re.IGNORECASE,
-        )
-        if m:
-            lead = normalize_text(m.group(0))
-            if lead not in leads:
-                leads.append(lead)
-        else:
-            first = split_sentences(text)[:1]
-            if first and first[0] not in leads:
-                leads.append(first[0])
-    return leads
-
-
 def document_summary_answer(doc_texts, max_points=MAX_SUMMARY_SENTENCES):
-    leads = chapter_lead_sentences(doc_texts)
     bullets = []
-    for lead in leads[:max_points]:
-        chunk = next((t for t in doc_texts if lead[:40] in t), "")
-        if chunk:
-            body = sentence_candidates_from_passage(chunk)[:2]
-            if body:
-                bullets.append(f"**{lead}** — {body[0]}")
-            else:
-                bullets.append(f"**{lead}**")
+    seen = set()
+    for chunk in doc_texts:
+        parsed = summarize_chunk(chunk)
+        if not parsed:
+            continue
+        label, body = parsed
+        if label in seen:
+            continue
+        seen.add(label)
+        if body:
+            bullets.append(f"**{label}** — {body}")
+        else:
+            bullets.append(f"**{label}**")
+        if len(bullets) >= max_points:
+            break
     return bullets
 
 
@@ -619,7 +641,7 @@ def chatbot_style_answer(query, retrieved_docs, doc_texts):
     )
 
 
-def summarize_method_stats(method, results, top_k, keyword_sim, semantic_sim):
+def summarize_method_stats(method, results, top_k, keyword_sim, semantic_sim, query):
     if not results:
         return {
             "Method": method,
@@ -634,15 +656,23 @@ def summarize_method_stats(method, results, top_k, keyword_sim, semantic_sim):
         sims = [r["semantic_sim"] for r in results]
     else:
         sims = [(r["keyword_sim"] + r["semantic_sim"]) / 2 for r in results]
-    rel = [r["llm_score"] for r in results]
+
+    if is_summary_query(query):
+        avg_sim = float(np.mean(sims))
+        relevance = round(1 + avg_sim * 4, 2)
+        strong = sum(1 for s in sims if s >= 0.25)
+    else:
+        rel = [r["llm_score"] for r in results]
+        relevance = round(float(np.mean(rel)), 2)
+        strong = sum(1 for s in rel if s >= 4)
+
     return {
         "Method": method,
         "avg_similarity": round(float(np.mean(sims)), 3),
-        "avg_relevance": round(float(np.mean(rel)), 2),
-        "strong_hits": sum(1 for s in rel if s >= 4),
+        "avg_relevance": relevance,
+        "strong_hits": strong,
         "top_k": top_k,
         "top_similarity": round(float(max(sims)), 3),
-        "top_relevance": max(rel),
     }
 
 
@@ -880,6 +910,23 @@ with st.expander("Tips for better results"):
 - **Hybrid** — keyword counts + chat-style answer.
 - For *summarize the PDF*, use **Semantic** or **Hybrid**.
 - Optional **HF_TOKEN** improves AI phrasing only.
+- **Images / charts / flowcharts** are not fully understood yet — see note below.
+        """
+    )
+
+with st.expander("Images, graphs, and flowcharts in PDFs"):
+    st.markdown(
+        """
+This app reads **embedded text** in the PDF. **OCR** (checkbox above) can read
+**printed words inside scanned pages or simple diagrams**, but it does **not**
+reliably interpret **flowchart arrows, chart axes, plots, or unlabeled figures**.
+
+For questions about a diagram, either:
+- use a PDF that includes a **text caption** for the figure, or
+- ask about **words printed on** the image (OCR may pick them up).
+
+Full **vision** understanding (like reading a biology flowchart) would need a
+**multimodal model** — not included in this version.
         """
     )
 
@@ -978,7 +1025,7 @@ if query:
                     method_results[method] = results
                     stats_rows.append(
                         summarize_method_stats(
-                            method, results, top_k, keyword_sim, semantic_sim
+                            method, results, top_k, keyword_sim, semantic_sim, query
                         )
                     )
             else:
@@ -994,7 +1041,7 @@ if query:
                     method_results[method] = results
                     stats_rows.append(
                         summarize_method_stats(
-                            method, results, top_k, keyword_sim, semantic_sim
+                            method, results, top_k, keyword_sim, semantic_sim, query
                         )
                     )
 
